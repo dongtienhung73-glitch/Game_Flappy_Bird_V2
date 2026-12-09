@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>Sky Hop V2.0</title>
+  <style>
+    * { box-sizing: border-box; font-family: Arial, sans-serif; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      background: #1e293b;
+      color: #f8fafc;
+      gap: 10px;
+      padding: 12px;
+      user-select: none;
+    }
+    .bar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    .diff-btn {
+      padding: 6px 14px;
+      border: 1px solid #64748b;
+      border-radius: 6px;
+      background: #0f172a;
+      color: #e2e8f0;
+      font-weight: bold;
+      cursor: pointer;
+    }
+    .diff-btn.active {
+      background: #facc15;
+      color: #0f172a;
+      border-color: #facc15;
+    }
+    canvas {
+      display: block;
+      background: #38bdf8;
+      border: 3px solid #e2e8f0;
+      border-radius: 10px;
+      cursor: pointer;
+    }
+    .mute-btn {
+      padding: 6px 12px;
+      border: none;
+      border-radius: 6px;
+      background: #38bdf8;
+      color: #0f172a;
+      font-weight: bold;
+      cursor: pointer;
+    }
+    .hint { font-size: 13px; color: #cbd5e1; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <span>Độ khó:</span>
+    <button type="button" class="diff-btn" data-diff="easy">Dễ</button>
+    <button type="button" class="diff-btn active" data-diff="medium">Trung bình</button>
+    <button type="button" class="diff-btn" data-diff="hard">Khó</button>
+  </div>
+
+  <canvas id="game" width="380" height="540"></canvas>
+
+  <div class="hint">
+    Bấm <b>Space</b> / <b>W</b> / <b>Mũi tên lên</b> hoặc <b>Click</b> vào khung để bay •
+    <button type="button" id="muteBtn" class="mute-btn">Âm thanh: BẬT</button>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+    const muteBtn = document.getElementById("muteBtn");
+    const diffBtns = document.querySelectorAll(".diff-btn");
+
+    const GROUND_H = 68;
+    const PLAY_H = canvas.height - GROUND_H;
+    const PIPE_W = 54;
+
+    const bestMap = { easy: 0, medium: 0, hard: 0 };
+    function loadBest(mode) {
+      try {
+        const v = localStorage.getItem("skyhop_best_" + mode);
+        if (v !== null) bestMap[mode] = parseInt(v, 10) || 0;
+      } catch (err) {}
+      return bestMap[mode];
+    }
+    function saveBest(mode, val) {
+      bestMap[mode] = val;
+      try {
+        localStorage.setItem("skyhop_best_" + mode, String(val));
+      } catch (err) {}
+    }
+
+    const MODES = {
+      easy: {
+        name: "Dễ",
+        speed: 1.75,
+        spacing: 235,
+        gap: 156,
+        gravity: 0.31,
+        jump: -6.2,
+        margin: 75
+      },
+      medium: {
+        name: "Trung bình",
+        speed: 2.4,
+        spacing: 195,
+        gap: 132,
+        gravity: 0.36,
+        jump: -6.8,
+        margin: 55
+      },
+      hard: {
+        name: "Khó",
+        speed: 2.85,
+        spacing: 182,
+        gap: 124,
+        gravity: 0.37,
+        jump: -6.9,
+        margin: 54
+      }
+    };
+
+    let mode = "medium";
+    let muted = false;
+    let audioCtx = null;
+    let gameState = "READY";
+    let score = 0;
+    let best = loadBest(mode);
+    let groundX = 0;
+    let prevTop = null;
+    let pipes = [];
+
+    const bird = { x: 88, y: 225, vy: 0, r: 14 };
+
+    function beep(freq, dur, type) {
+      if (muted) return;
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        if (!audioCtx) audioCtx = new AC();
+        if (audioCtx.state === "suspended") audioCtx.resume();
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = type || "sine";
+        osc.frequency.value = freq;
+        gain.gain.value = 0.06;
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start();
+        osc.stop(audioCtx.currentTime + dur);
+      } catch (err) {}
+    }
+
+    function reset() {
+      bird.y = 225;
+      bird.vy = 0;
+      pipes = [];
+      prevTop = null;
+      score = 0;
+      best = loadBest(mode);
+      gameState = "READY";
+    }
+
+    function setMode(newMode) {
+      if (!MODES[newMode]) return;
+      mode = newMode;
+      diffBtns.forEach((b) => b.classList.toggle("active", b.dataset.diff === newMode));
+      reset();
+    }
+
+    diffBtns.forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setMode(btn.dataset.diff);
+        btn.blur();
+      });
+    });
+
+    muteBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      muted = !muted;
+      muteBtn.textContent = muted ? "Âm thanh: TẮT" : "Âm thanh: BẬT";
+      muteBtn.blur();
+    });
+
+    function pickPipeTop() {
+      const cfg = MODES[mode];
+      const minT = cfg.margin;
+      const maxT = Math.max(minT + 10, PLAY_H - cfg.gap - cfg.margin);
+      let top;
+
+      if (mode === "easy") {
+        const mid = (minT + maxT) / 2;
+        const spread = (maxT - minT) * 0.35;
+        top = mid + (Math.random() * 2 - 1) * spread;
+        if (prevTop !== null) {
+          top = Math.max(prevTop - 95, Math.min(prevTop + 95, top));
+        }
+      } else if (mode === "hard") {
+        const mid = (minT + maxT) / 2;
+        const spread = (maxT - minT) * 0.45;
+        top = mid + (Math.random() * 2 - 1) * spread;
+        if (prevTop !== null) {
+          const delta = top - prevTop;
+          if (Math.abs(delta) > 115) {
+            top = prevTop + (delta >= 0 ? 115 : -115);
+          } else if (Math.abs(delta) < 48) {
+            top = prevTop + (delta >= 0 ? 52 : -52);
+          }
+        }
+      } else {
+        top = minT + Math.random() * (maxT - minT);
+      }
+
+      top = Math.round(Math.max(minT, Math.min(maxT, top)));
+      prevTop = top;
+      return top;
+    }
+
+    function addPipe() {
+      const cfg = MODES[mode];
+      pipes.push({
+        x: canvas.width + 10,
+        top: pickPipeTop(),
+        gap: cfg.gap,
+        scored: false
+      });
+    }
+
+    function flapOrStart() {
+      const cfg = MODES[mode];
+      if (gameState === "READY") {
+        gameState = "PLAYING";
+        bird.vy = cfg.jump;
+        addPipe();
+        beep(520, 0.1, "triangle");
+      } else if (gameState === "PLAYING") {
+        bird.vy = cfg.jump;
+        beep(540, 0.09, "triangle");
+      } else if (gameState === "GAMEOVER") {
+        reset();
+      }
+    }
+
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "Space" || e.code === "ArrowUp" || e.code === "KeyW") {
+        e.preventDefault();
+        flapOrStart();
+      }
+    });
+
+    canvas.addEventListener("mousedown", flapOrStart);
+
+    function hitCircleRect(cx, cy, cr, rx, ry, rw, rh) {
+      const nx = Math.max(rx, Math.min(cx, rx + rw));
+      const ny = Math.max(ry, Math.min(cy, ry + rh));
+      const dx = cx - nx;
+      const dy = cy - ny;
+      return dx * dx + dy * dy < cr * cr;
+    }
+
+    function die() {
+      if (gameState === "GAMEOVER") return;
+      gameState = "GAMEOVER";
+      if (score > best) {
+        best = score;
+        saveBest(mode, best);
+      }
+      beep(170, 0.22, "sawtooth");
+    }
+
+    function update() {
+      const cfg = MODES[mode];
+      if (gameState === "READY") {
+        bird.y = 225 + Math.sin(Date.now() * 0.005) * 8;
+        groundX = (groundX + 1.5) % 24;
+        return;
+      }
+      if (gameState !== "PLAYING") return;
+
+      groundX = (groundX + cfg.speed) % 24;
+      bird.vy += cfg.gravity;
+      bird.y += bird.vy;
+
+      if (bird.y - bird.r < 0) {
+        bird.y = bird.r;
+        bird.vy = 0;
+      }
+      if (bird.y + bird.r >= PLAY_H) {
+        bird.y = PLAY_H - bird.r;
+        die();
+        return;
+      }
+
+      const lastPipe = pipes[pipes.length - 1];
+      if (!lastPipe || lastPipe.x < canvas.width - cfg.spacing) {
+        addPipe();
+      }
+
+      for (let i = pipes.length - 1; i >= 0; i--) {
+        const p = pipes[i];
+        p.x -= cfg.speed;
+
+        const botY = p.top + p.gap;
+        const botH = PLAY_H - botY;
+
+        if (
+          hitCircleRect(bird.x, bird.y, bird.r, p.x, 0, PIPE_W, p.top) ||
+          hitCircleRect(bird.x, bird.y, bird.r, p.x, botY, PIPE_W, botH)
+        ) {
+          die();
+          break;
+        }
+
+        if (!p.scored && p.x + PIPE_W < bird.x) {
+          p.scored = true;
+          score++;
+          beep(760, 0.11, "sine");
+        }
+
+        if (p.x + PIPE_W < -25) {
+          pipes.splice(i, 1);
+        }
+      }
+    }
+
+    function draw() {
+      const cfg = MODES[mode];
+
+      ctx.fillStyle = mode === "easy" ? "#7dd3fc" : mode === "hard" ? "#fdba74" : "#38bdf8";
+      ctx.fillRect(0, 0, canvas.width, PLAY_H);
+
+      ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
+      const clouds = [[65, 90, 24], [235, 125, 20], [315, 75, 18]];
+      for (let i = 0; i < clouds.length; i++) {
+        const c = clouds[i];
+        ctx.beginPath();
+        ctx.arc(c[0], c[1], c[2], 0, Math.PI * 2);
+        ctx.arc(c[0] + c[2] * 0.8, c[1] + 4, c[2] * 0.75, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      for (let i = 0; i < pipes.length; i++) {
+        const p = pipes[i];
+        const botY = p.top + p.gap;
+        ctx.fillStyle = mode === "hard" ? "#15803d" : "#16a34a";
+        ctx.fillRect(p.x, 0, PIPE_W, p.top);
+        ctx.fillRect(p.x, botY, PIPE_W, PLAY_H - botY);
+
+        ctx.fillStyle = "#14532d";
+        ctx.fillRect(p.x - 4, p.top - 18, PIPE_W + 8, 18);
+        ctx.fillRect(p.x - 4, botY, PIPE_W + 8, 18);
+      }
+
+      ctx.fillStyle = "#84cc16";
+      ctx.fillRect(0, PLAY_H, canvas.width, 14);
+      ctx.fillStyle = "#b45309";
+      ctx.fillRect(0, PLAY_H + 14, canvas.width, GROUND_H - 14);
+
+      ctx.strokeStyle = "#65a30d";
+      ctx.lineWidth = 3;
+      for (let x = -groundX; x < canvas.width; x += 24) {
+        ctx.beginPath();
+        ctx.moveTo(x, PLAY_H + 14);
+        ctx.lineTo(x - 10, PLAY_H);
+        ctx.stroke();
+      }
+
+      ctx.save();
+      ctx.translate(bird.x, bird.y);
+      ctx.rotate(Math.max(-0.45, Math.min(0.85, bird.vy * 0.08)));
+
+      ctx.fillStyle = "#facc15";
+      ctx.beginPath();
+      ctx.arc(0, 0, bird.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "#854d0e";
+      ctx.stroke();
+
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(5, -4, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#0f172a";
+      ctx.beginPath();
+      ctx.arc(6.5, -4, 2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#f97316";
+      ctx.beginPath();
+      ctx.moveTo(bird.r - 2, -1);
+      ctx.lineTo(bird.r + 9, 3);
+      ctx.lineTo(bird.r - 2, 7);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "bold 28px Arial";
+      ctx.textAlign = "center";
+      ctx.fillText(String(score), canvas.width / 2, 52);
+
+      ctx.font = "bold 12px Arial";
+      ctx.textAlign = "left";
+      ctx.fillText("ĐỘ KHÓ: " + cfg.name.toUpperCase(), 12, 26);
+
+      ctx.textAlign = "right";
+      ctx.fillText("BEST: " + best, canvas.width - 12, 26);
+
+      ctx.textAlign = "center";
+      if (gameState === "READY") {
+        ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
+        ctx.fillRect(34, 152, canvas.width - 68, 118);
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "bold 20px Arial";
+        ctx.fillText("SẴN SÀNG BAY!", canvas.width / 2, 188);
+        ctx.font = "14px Arial";
+        ctx.fillText("Bấm Space hoặc Click để bắt đầu", canvas.width / 2, 218);
+        ctx.fillStyle = "#bae6fd";
+        ctx.font = "12px Arial";
+        ctx.fillText("Chế độ hiện tại: " + cfg.name, canvas.width / 2, 246);
+      } else if (gameState === "GAMEOVER") {
+        ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
+        ctx.fillRect(34, 152, canvas.width - 68, 152);
+        ctx.fillStyle = "#f87171";
+        ctx.font = "bold 24px Arial";
+        ctx.fillText("VA CHẠM RỒI!", canvas.width / 2, 190);
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "15px Arial";
+        ctx.fillText("Điểm: " + score + "  |  Best (" + cfg.name + "): " + best, canvas.width / 2, 226);
+        ctx.fillStyle = "#38bdf8";
+        ctx.font = "bold 14px Arial";
+        ctx.fillText("Bấm Space hoặc Click để chơi lại", canvas.width / 2, 272);
+      }
+    }
+
+    function loop() {
+      try {
+        update();
+        draw();
+      } catch (err) {
+        ctx.fillStyle = "#0f172a";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#f87171";
+        ctx.font = "14px Arial";
+        ctx.textAlign = "left";
+        ctx.fillText("Lỗi: " + err.message, 12, 30);
+      }
+      requestAnimationFrame(loop);
+    }
+
+    loop();
+  </script>
+</body>
+</html>
